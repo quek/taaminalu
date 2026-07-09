@@ -476,6 +476,51 @@ mod tests {
     }
 
     #[test]
+    fn test_east_asian_ambiguous文字が全角幅で配置される() {
+        // ①② などの East Asian Width = Ambiguous 文字は全角(2セル)で配置されるべき
+        let cases = ['①', '②', '③', '□', '△', '○', '☆', '※'];
+        for ch in cases {
+            let mut term = TermWrapper::new(80, 24);
+            let mut buf = [0u8; 4];
+            term.process(ch.encode_utf8(&mut buf).as_bytes());
+            let grid = term.inner().grid();
+            let row = &grid[Line(0)];
+            assert!(
+                row[Column(0)].flags.contains(Flags::WIDE_CHAR),
+                "{ch:?} は WIDE_CHAR フラグを持つべき"
+            );
+            assert!(
+                row[Column(1)].flags.contains(Flags::WIDE_CHAR_SPACER),
+                "{ch:?} の次セルは WIDE_CHAR_SPACER であるべき"
+            );
+            assert_eq!(row[Column(0)].c, ch, "本体セルの文字");
+        }
+    }
+
+    #[test]
+    fn test_ambiguous文字の後続文字は2セル進んだ位置に配置される() {
+        let mut term = TermWrapper::new(80, 24);
+        term.process("①x".as_bytes());
+        let grid = term.inner().grid();
+        let row = &grid[Line(0)];
+        assert_eq!(row[Column(0)].c, '①', "col0 は ①");
+        assert!(row[Column(1)].flags.contains(Flags::WIDE_CHAR_SPACER), "col1 は spacer");
+        assert_eq!(row[Column(2)].c, 'x', "col2 は x（① が全角なので2セル進む）");
+    }
+
+    #[test]
+    fn test_通常のascii文字は半角のまま() {
+        // 回帰防止: ASCII は半角(WIDE_CHAR なし)のまま
+        let mut term = TermWrapper::new(80, 24);
+        term.process("ab".as_bytes());
+        let grid = term.inner().grid();
+        let row = &grid[Line(0)];
+        assert!(!row[Column(0)].flags.contains(Flags::WIDE_CHAR), "'a' は半角");
+        assert_eq!(row[Column(0)].c, 'a');
+        assert_eq!(row[Column(1)].c, 'b', "'b' は col1（'a' が半角なので1セル進む）");
+    }
+
+    #[test]
     fn test_スクロールバック時にword_boundaryがビューポート相対で正しい境界を返す() {
         let mut term = TermWrapper::new(80, 24);
         // 履歴行: "hello world N" (50行)

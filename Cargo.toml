@@ -16,6 +16,11 @@ windows-numerics = "0.3"
 [build-dependencies]
 embed-resource = "3"
 
+# East Asian Ambiguous 文字（①②□△ 等）を全角表示にするため alacritty_terminal をフォーク。
+# 差分は input() の幅判定 c.width() → c.width_cjk() の1行のみ。詳細は vendor/alacritty_terminal/PATCH.md。
+[patch.crates-io]
+alacritty_terminal = { path = "vendor/alacritty_terminal" }
+
 [dependencies.windows]
 version = "0.62"
 features = [
