@@ -31,6 +31,16 @@ fn has_modifiers(mods: &Modifiers) -> bool {
     mods.shift || mods.alt || mods.ctrl
 }
 
+/// マウスレポート用の修飾ビット（xterm: Shift=4, Alt/Meta=8, Ctrl=16）。
+/// ボタンコード Cb に加算合成する。
+pub fn mouse_modifier_bits(mods: &Modifiers) -> u8 {
+    let mut b = 0u8;
+    if mods.shift { b += 4; }
+    if mods.alt { b += 8; }
+    if mods.ctrl { b += 16; }
+    b
+}
+
 // --- キーシーケンス生成 ---
 
 /// 特殊キー → VT エスケープシーケンス (修飾キー対応)
@@ -176,5 +186,15 @@ mod tests {
         // Ctrl+Tab は WM_CHAR で処理されるため build_key_sequence は None を返す
         let seq = build_key_sequence(VK_TAB, &m(false, false, true));
         assert_eq!(seq, None);
+    }
+
+    #[test]
+    fn mouse_modifier_bits_が_shift4_alt8_ctrl16_を合成する() {
+        assert_eq!(mouse_modifier_bits(&m(false, false, false)), 0);
+        assert_eq!(mouse_modifier_bits(&m(true, false, false)), 4);
+        assert_eq!(mouse_modifier_bits(&m(false, true, false)), 8);
+        assert_eq!(mouse_modifier_bits(&m(false, false, true)), 16);
+        assert_eq!(mouse_modifier_bits(&m(false, true, true)), 24);
+        assert_eq!(mouse_modifier_bits(&m(true, true, true)), 28);
     }
 }

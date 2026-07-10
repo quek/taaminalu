@@ -362,6 +362,36 @@ impl TermWrapper {
         self.term.mode().contains(TermMode::ALT_SCREEN)
     }
 
+    /// マウスレポートが有効か（DECSET 1000/1002/1003 のいずれか）
+    pub fn is_mouse_reporting(&self) -> bool {
+        self.term.mode().intersects(TermMode::MOUSE_MODE)
+    }
+
+    /// SGR マウスエンコード（DECSET 1006）が有効か
+    pub fn is_sgr_mouse(&self) -> bool {
+        self.term.mode().contains(TermMode::SGR_MOUSE)
+    }
+
+    /// ボタン押下中モーション報告（DECSET 1002）が有効か
+    pub fn is_mouse_drag(&self) -> bool {
+        self.term.mode().contains(TermMode::MOUSE_DRAG)
+    }
+
+    /// 全モーション報告（DECSET 1003）が有効か
+    pub fn is_mouse_motion(&self) -> bool {
+        self.term.mode().contains(TermMode::MOUSE_MOTION)
+    }
+
+    /// alternate scroll（DECSET 1007）が有効か
+    pub fn is_alternate_scroll(&self) -> bool {
+        self.term.mode().contains(TermMode::ALTERNATE_SCROLL)
+    }
+
+    /// アプリケーションカーソルキーモード（DECCKM: DECSET 1）が有効か
+    pub fn is_app_cursor(&self) -> bool {
+        self.term.mode().contains(TermMode::APP_CURSOR)
+    }
+
     /// スクロールバックを解除して最下部に戻る
     pub fn scroll_to_bottom(&mut self) {
         self.term.scroll_display(Scroll::Bottom);
@@ -424,6 +454,70 @@ mod tests {
     fn test_is_alt_screenのデフォルトはfalse() {
         let term = TermWrapper::new(80, 24);
         assert!(!term.is_alt_screen());
+    }
+
+    // --- マウスモード判定アクセサ ---
+
+    #[test]
+    fn test_マウスレポートのデフォルトはoff() {
+        let term = TermWrapper::new(80, 24);
+        assert!(!term.is_mouse_reporting());
+        assert!(!term.is_sgr_mouse());
+        assert!(!term.is_mouse_drag());
+        assert!(!term.is_mouse_motion());
+    }
+
+    #[test]
+    fn test_decset1000でマウスレポートが有効になり1000lで無効に戻る() {
+        let mut term = TermWrapper::new(80, 24);
+        term.process(b"\x1b[?1000h");
+        assert!(term.is_mouse_reporting(), "1000h でレポート有効");
+        term.process(b"\x1b[?1000l");
+        assert!(!term.is_mouse_reporting(), "1000l でレポート無効");
+    }
+
+    #[test]
+    fn test_decset1002でドラッグ報告が有効になる() {
+        let mut term = TermWrapper::new(80, 24);
+        term.process(b"\x1b[?1002h");
+        assert!(term.is_mouse_drag());
+        assert!(term.is_mouse_reporting(), "1002 も MOUSE_MODE に含まれる");
+    }
+
+    #[test]
+    fn test_decset1003で全モーション報告が有効になる() {
+        let mut term = TermWrapper::new(80, 24);
+        term.process(b"\x1b[?1003h");
+        assert!(term.is_mouse_motion());
+        assert!(term.is_mouse_reporting());
+    }
+
+    #[test]
+    fn test_decset1006でsgrマウスが有効になる() {
+        let mut term = TermWrapper::new(80, 24);
+        term.process(b"\x1b[?1006h");
+        assert!(term.is_sgr_mouse());
+        term.process(b"\x1b[?1006l");
+        assert!(!term.is_sgr_mouse());
+    }
+
+    #[test]
+    fn test_alternate_scrollのデフォルトはonで1007lで無効になる() {
+        let mut term = TermWrapper::new(80, 24);
+        // alacritty_terminal の TermMode::default() は ALTERNATE_SCROLL を含む
+        assert!(term.is_alternate_scroll(), "1007 はデフォルト ON");
+        term.process(b"\x1b[?1007l");
+        assert!(!term.is_alternate_scroll(), "1007l で無効化");
+    }
+
+    #[test]
+    fn test_decckmでアプリケーションカーソルキーが有効になる() {
+        let mut term = TermWrapper::new(80, 24);
+        assert!(!term.is_app_cursor(), "DECCKM はデフォルト OFF");
+        term.process(b"\x1b[?1h");
+        assert!(term.is_app_cursor(), "1h(DECCKM) でアプリケーションカーソルキー有効");
+        term.process(b"\x1b[?1l");
+        assert!(!term.is_app_cursor());
     }
 
     // --- scroll_to_bottom ---

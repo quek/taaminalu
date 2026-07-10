@@ -83,6 +83,9 @@ pub struct App {
     pub drag_origin: Option<(i16, i16, usize, usize)>,
     /// 直前のクリック情報（ダブルクリック検出用: 時刻, row, col）
     pub last_click: Option<(Instant, usize, usize)>,
+    /// マウスレポートで直前に報告したセル (row, col)。
+    /// モーション報告の間引き（同一セル内移動は送らない）に使う。ボタン離上で None にクリア。
+    pub last_report_cell: Option<(usize, usize)>,
     /// アクティブタブに未描画の更新があるか。
     /// PTY リーダーがパース用ロック内で立て、UI スレッドの 16ms フレームタイマーが
     /// check-and-clear して再描画する（出力を 60fps に合体）。
@@ -99,6 +102,7 @@ impl App {
             selection: None,
             drag_origin: None,
             last_click: None,
+            last_report_cell: None,
             dirty: false,
         })
     }

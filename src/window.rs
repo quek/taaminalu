@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use windows::Win32::Foundation::{
     CloseHandle, HGLOBAL, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
-use windows::Win32::Graphics::Gdi::InvalidateRect;
+use windows::Win32::Graphics::Gdi::{InvalidateRect, ScreenToClient};
 use windows::Win32::Storage::FileSystem::ReadFile;
 use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -24,7 +24,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::app::{App, Selection, SelectionMode};
-use crate::input::{build_key_sequence, get_modifiers};
+use crate::input::{build_key_sequence, get_modifiers, mouse_modifier_bits};
 use crate::pty::{ShellType, get_wsl_distros};
 use crate::render::TabBarHitResult;
 use crate::tab::TabId;
@@ -528,6 +528,13 @@ unsafe extern "system" fn wnd_proc(
             let py = ((lparam.0 >> 16) & 0xFFFF) as i16;
             if let Some(app) = get_app(hwnd) {
                 let mut app = app.lock().unwrap();
+                // マウスモード有効時はレポートを送りローカル選択はしない
+                if in_mouse_report_mode(&app, py) {
+                    send_mouse_report(&mut app, px, py, 0, MouseEventKind::Press);
+                    drop(app);
+                    unsafe { SetCapture(hwnd); } // ドラッグ移動・離上を受け取るため
+                    return LRESULT(0);
+                }
                 let (_, grid_y) = app.grid_origin();
                 if (py as f32) < grid_y {
                     drop(app);
@@ -584,6 +591,23 @@ unsafe extern "system" fn wnd_proc(
                 let mut app = app.lock().unwrap();
                 let px = (lparam.0 & 0xFFFF) as i16;
                 let py = ((lparam.0 >> 16) & 0xFFFF) as i16;
+                // マウスモード有効時はモーション報告（1002=ボタン押下中/1003=常時）
+                if in_mouse_report_mode(&app, py) {
+                    // wparam の MK_* フラグでボタン押下状態を判定
+                    let mk = wparam.0;
+                    let lmb = mk & 0x0001 != 0; // MK_LBUTTON
+                    let rmb = mk & 0x0002 != 0; // MK_RBUTTON
+                    let mmb = mk & 0x0010 != 0; // MK_MBUTTON
+                    let any_button = lmb || rmb || mmb;
+                    let should_report = (app.active().term.is_mouse_drag() && any_button)
+                        || app.active().term.is_mouse_motion();
+                    if should_report {
+                        // ボタン基本コード（無し=3 → encode 側で motion ビット +32 → 35）
+                        let button = if lmb { 0 } else if mmb { 1 } else if rmb { 2 } else { 3 };
+                        send_mouse_report(&mut app, px, py, button, MouseEventKind::Motion);
+                    }
+                    return LRESULT(0);
+                }
                 let pos = app.screen_to_grid(px as f32, py as f32);
                 let current_offset = app.active().term.display_offset();
                 let history = app.active().term.history_size();
@@ -649,8 +673,15 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_LBUTTONUP => {
             unsafe { let _ = ReleaseCapture(); }
+            let px = (lparam.0 & 0xFFFF) as i16;
+            let py = ((lparam.0 >> 16) & 0xFFFF) as i16;
             if let Some(app) = get_app(hwnd) {
                 let mut app = app.lock().unwrap();
+                if in_mouse_report_mode(&app, py) {
+                    send_mouse_report(&mut app, px, py, 0, MouseEventKind::Release);
+                    app.last_report_cell = None; // ドラッグ終了
+                    return LRESULT(0);
+                }
                 app.drag_origin = None;
                 // 選択範囲があればコピーしてハイライトを残す
                 let copy_range = app.selection.as_ref().map(|sel| (sel.start, sel.end));
@@ -670,11 +701,75 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_MBUTTONDOWN => {
+            let px = (lparam.0 & 0xFFFF) as i16;
+            let py = ((lparam.0 >> 16) & 0xFFFF) as i16;
+            if let Some(app) = get_app(hwnd) {
+                let mut app = app.lock().unwrap();
+                if in_mouse_report_mode(&app, py) {
+                    send_mouse_report(&mut app, px, py, 1, MouseEventKind::Press);
+                    drop(app);
+                    unsafe { SetCapture(hwnd); }
+                    return LRESULT(0);
+                }
+            }
+            // マウスモード外は従来どおりクリップボード貼り付け
             paste_from_clipboard(hwnd);
             LRESULT(0)
         }
+        WM_MBUTTONUP => {
+            unsafe { let _ = ReleaseCapture(); }
+            let px = (lparam.0 & 0xFFFF) as i16;
+            let py = ((lparam.0 >> 16) & 0xFFFF) as i16;
+            if let Some(app) = get_app(hwnd) {
+                let mut app = app.lock().unwrap();
+                if in_mouse_report_mode(&app, py) {
+                    send_mouse_report(&mut app, px, py, 1, MouseEventKind::Release);
+                    app.last_report_cell = None;
+                    return LRESULT(0);
+                }
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_RBUTTONDOWN => {
+            let px = (lparam.0 & 0xFFFF) as i16;
+            let py = ((lparam.0 >> 16) & 0xFFFF) as i16;
+            if let Some(app) = get_app(hwnd) {
+                let mut app = app.lock().unwrap();
+                if in_mouse_report_mode(&app, py) {
+                    send_mouse_report(&mut app, px, py, 2, MouseEventKind::Press);
+                    drop(app);
+                    unsafe { SetCapture(hwnd); }
+                    return LRESULT(0);
+                }
+            }
+            // マウスモード外は従来どおり既定処理（右ボタンはローカル機能なし）
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_RBUTTONUP => {
+            unsafe { let _ = ReleaseCapture(); }
+            let px = (lparam.0 & 0xFFFF) as i16;
+            let py = ((lparam.0 >> 16) & 0xFFFF) as i16;
+            if let Some(app) = get_app(hwnd) {
+                let mut app = app.lock().unwrap();
+                if in_mouse_report_mode(&app, py) {
+                    send_mouse_report(&mut app, px, py, 2, MouseEventKind::Release);
+                    app.last_report_cell = None;
+                    return LRESULT(0);
+                }
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
         WM_MOUSEWHEEL => {
             let delta = (wparam.0 >> 16) as i16;
+            // WM_MOUSEWHEEL の lparam はスクリーン座標 → クライアント座標へ変換
+            let mut pt = POINT {
+                x: (lparam.0 & 0xFFFF) as i16 as i32,
+                y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+            };
+            unsafe { let _ = ScreenToClient(hwnd, &mut pt); }
+            let px = pt.x as i16;
+            let py = pt.y as i16;
+
             // システム設定からノッチあたりのスクロール行数を取得
             let mut lines_per_notch: u32 = 3;
             unsafe {
@@ -685,14 +780,36 @@ unsafe extern "system" fn wnd_proc(
                     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
                 );
             }
-            let lines = calc_scroll_lines(delta, lines_per_notch);
-            if lines != 0
-                && let Some(app) = get_app(hwnd) {
-                    let mut app = app.lock().unwrap();
+
+            if let Some(app) = get_app(hwnd) {
+                let mut app = app.lock().unwrap();
+                // 1. マウスモード: ホイールをボタン 64(上)/65(下) で 1 ノッチ 1 件報告
+                if in_mouse_report_mode(&app, py) {
+                    let notches = calc_scroll_lines(delta, 1);
+                    if notches != 0 {
+                        let button = if notches > 0 { 64 } else { 65 };
+                        let count = notches.unsigned_abs() as usize;
+                        let (row0, col0) = app.screen_to_grid(px as f32, py as f32);
+                        let mods = mouse_modifier_bits(&get_modifiers());
+                        let sgr = app.active().term.is_sgr_mouse();
+                        for _ in 0..count {
+                            let rep = MouseReport { button, mods, col0, row0, kind: MouseEventKind::Press };
+                            if let Some(bytes) = encode_mouse_report(&rep, sgr) {
+                                let _ = app.write_pty(&bytes);
+                            }
+                        }
+                    }
+                    return LRESULT(0);
+                }
+                // 2. alt-screen + alternate scroll(1007): ホイール→矢印キー（DECCKM 尊重）
+                // 3. それ以外: ローカルのスクロールバック移動
+                let lines = calc_scroll_lines(delta, lines_per_notch);
+                if lines != 0 {
                     let idx = app.active_tab;
                     let tab = &mut app.tabs[idx];
-                    if tab.term.is_alt_screen() {
-                        let keys = alt_screen_arrow_keys(lines);
+                    if tab.term.is_alt_screen() && tab.term.is_alternate_scroll() {
+                        let app_cursor = tab.term.is_app_cursor();
+                        let keys = alt_screen_arrow_keys(lines, app_cursor);
                         let _ = tab.write_pty(&keys);
                     } else {
                         tab.term.scroll_display(alacritty_terminal::grid::Scroll::Delta(lines));
@@ -701,6 +818,7 @@ unsafe extern "system" fn wnd_proc(
                         // スクロールでカーソルの画面 Y が動く → IME に再レイアウトを促す
                         notify_tsf_layout_change(hwnd);
                     }
+                }
             }
             LRESULT(0)
         }
@@ -969,6 +1087,69 @@ fn paste_from_clipboard(hwnd: HWND) {
     }
 }
 
+// --- マウスレポート（VT マウストラッキング）エンコード ---
+
+/// マウスレポートのイベント種別。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MouseEventKind {
+    /// ボタン押下・ホイール（SGR 末尾 M、motion ビットなし）
+    Press,
+    /// ボタン離上（SGR 末尾 m、Normal ではボタンコード 3）
+    Release,
+    /// ドラッグ/移動（Cb に motion ビット 0x20 を加える。SGR 末尾 M）
+    Motion,
+}
+
+/// マウスレポート 1 件分の情報。
+pub struct MouseReport {
+    /// ボタン基本コード（左=0, 中=1, 右=2, ボタン無しモーション=3, ホイール上=64, 下=65）。
+    /// motion/release への変換は encode 側で行う。
+    pub button: u8,
+    /// 修飾ビット（Shift=4, Alt=8, Ctrl=16）。実運用では Shift バイパスにより Alt/Ctrl のみ。
+    pub mods: u8,
+    /// 0-indexed のビューポート相対セル座標。
+    pub col0: usize,
+    pub row0: usize,
+    pub kind: MouseEventKind,
+}
+
+/// マウスレポートをエンコードする。
+/// `sgr=true` で SGR(1006) 形式 `ESC[<Cb;Cx;Cy(M|m)`、false で Normal(X10) 形式 `ESC[M Cb Cx Cy`。
+/// Normal は各値 +32、リリースはボタン識別不可でコード 3。座標 1-based で 223 超は None（Alacritty 準拠）。
+pub fn encode_mouse_report(rep: &MouseReport, sgr: bool) -> Option<Vec<u8>> {
+    let motion = rep.kind == MouseEventKind::Motion;
+    let release = rep.kind == MouseEventKind::Release;
+
+    // 生ボタンコード Cb（+32 オフセット前）。
+    let mut cb = rep.button;
+    if motion {
+        cb = cb.saturating_add(32); // motion ビット
+    }
+    if release && !sgr {
+        // Normal/legacy はどのボタンの離上も区別できずコード 3 で送る。
+        cb = 3;
+    }
+    cb = cb.saturating_add(rep.mods);
+
+    // 1-based 座標。
+    let col1 = rep.col0.saturating_add(1);
+    let row1 = rep.row0.saturating_add(1);
+
+    if sgr {
+        let final_ch = if release { 'm' } else { 'M' };
+        Some(format!("\x1b[<{};{};{}{}", cb, col1, row1, final_ch).into_bytes())
+    } else {
+        // Normal は 1 バイトに +32 して収めるため座標上限 223(=255-32)。超過は破棄。
+        if col1 > 223 || row1 > 223 {
+            return None;
+        }
+        let cb_byte = 32u8.saturating_add(cb);
+        let cx_byte = 32u8.saturating_add(col1 as u8);
+        let cy_byte = 32u8.saturating_add(row1 as u8);
+        Some(vec![0x1b, b'[', b'M', cb_byte, cx_byte, cy_byte])
+    }
+}
+
 /// ホイールデルタからスクロール行数を計算
 /// delta: WM_MOUSEWHEEL の上位ワード（正=上、負=下）
 /// lines_per_notch: 1ノッチ (WHEEL_DELTA=120) あたりのスクロール行数
@@ -984,22 +1165,61 @@ pub fn calc_scroll_lines(delta: i16, lines_per_notch: u32) -> i32 {
     }
 }
 
-/// ALT_SCREEN 時に送信する矢印キーシーケンスを生成
-/// lines > 0: 上矢印 (ESC[A) を lines 回
-/// lines < 0: 下矢印 (ESC[B) を |lines| 回
-pub fn alt_screen_arrow_keys(lines: i32) -> Vec<u8> {
-    let (seq, count) = if lines > 0 {
-        (b"\x1b[A", lines as usize)
+/// ALT_SCREEN + alternate scroll(1007) 時に送信する矢印キーシーケンスを生成。
+/// lines > 0: 上矢印を lines 回 / lines < 0: 下矢印を |lines| 回。
+/// `app_cursor=true`（DECCKM 有効）のとき SS3 形式 `ESC O A/B`、false のとき CSI 形式 `ESC[A/B`。
+pub fn alt_screen_arrow_keys(lines: i32, app_cursor: bool) -> Vec<u8> {
+    let seq: &[u8] = if lines > 0 {
+        if app_cursor { b"\x1bOA" } else { b"\x1b[A" }
     } else if lines < 0 {
-        (b"\x1b[B", lines.unsigned_abs() as usize)
+        if app_cursor { b"\x1bOB" } else { b"\x1b[B" }
     } else {
         return Vec::new();
     };
+    let count = lines.unsigned_abs() as usize;
     let mut result = Vec::with_capacity(seq.len() * count);
     for _ in 0..count {
         result.extend_from_slice(seq);
     }
     result
+}
+
+/// マウスレポートがこのイベントを消費すべき状況か判定する。
+/// true のときローカルの選択/コピー/貼付/スクロールは行わず、マウスレポートを送る。
+/// - マウスモード(1000/1002/1003)有効
+/// - Shift 非押下（Shift はローカル選択へのバイパス）
+/// - スクロールバック非表示（display_offset == 0）
+/// - タブバー領域外（py がグリッド原点以下）
+///
+/// py はクライアント座標。
+fn in_mouse_report_mode(app: &App, py: i16) -> bool {
+    if !app.active().term.is_mouse_reporting() {
+        return false;
+    }
+    if get_modifiers().shift {
+        return false;
+    }
+    if app.active().term.display_offset() != 0 {
+        return false;
+    }
+    let (_, grid_y) = app.grid_origin();
+    (py as f32) >= grid_y
+}
+
+/// マウスレポートを 1 件送信する。クライアント座標 (px, py)。
+/// モーションは同一セルなら送らない（dedup）。呼び出し側は事前に in_mouse_report_mode を確認すること。
+fn send_mouse_report(app: &mut App, px: i16, py: i16, button: u8, kind: MouseEventKind) {
+    let (row0, col0) = app.screen_to_grid(px as f32, py as f32);
+    if kind == MouseEventKind::Motion && app.last_report_cell == Some((row0, col0)) {
+        return; // 同一セル内の移動は報告しない
+    }
+    let mods = mouse_modifier_bits(&get_modifiers());
+    let sgr = app.active().term.is_sgr_mouse();
+    let rep = MouseReport { button, mods, col0, row0, kind };
+    if let Some(bytes) = encode_mouse_report(&rep, sgr) {
+        let _ = app.write_pty(&bytes);
+    }
+    app.last_report_cell = Some((row0, col0));
 }
 
 #[cfg(test)]
@@ -1044,22 +1264,135 @@ mod tests {
     // --- alt_screen_arrow_keys ---
 
     #[test]
-    fn test_上矢印キー3回() {
-        let keys = alt_screen_arrow_keys(3);
-        // ESC[A = [0x1b, 0x5b, 0x41] × 3
+    fn test_上矢印キー3回_csi形式() {
+        // DECCKM オフ: CSI 形式 ESC[A × 3
+        let keys = alt_screen_arrow_keys(3, false);
         assert_eq!(keys, b"\x1b[A\x1b[A\x1b[A");
     }
 
     #[test]
-    fn test_下矢印キー2回() {
-        let keys = alt_screen_arrow_keys(-2);
-        // ESC[B = [0x1b, 0x5b, 0x42] × 2
+    fn test_下矢印キー2回_csi形式() {
+        let keys = alt_screen_arrow_keys(-2, false);
         assert_eq!(keys, b"\x1b[B\x1b[B");
     }
 
     #[test]
+    fn test_decckm有効時はss3形式の矢印() {
+        // DECCKM オン: SS3 形式 ESC O A / ESC O B
+        assert_eq!(alt_screen_arrow_keys(2, true), b"\x1bOA\x1bOA");
+        assert_eq!(alt_screen_arrow_keys(-1, true), b"\x1bOB");
+    }
+
+    #[test]
     fn test_0行なら空() {
-        let keys = alt_screen_arrow_keys(0);
-        assert!(keys.is_empty());
+        assert!(alt_screen_arrow_keys(0, false).is_empty());
+        assert!(alt_screen_arrow_keys(0, true).is_empty());
+    }
+
+    // --- encode_mouse_report ---
+
+    fn rep(button: u8, mods: u8, col0: usize, row0: usize, kind: MouseEventKind) -> MouseReport {
+        MouseReport { button, mods, col0, row0, kind }
+    }
+
+    #[test]
+    fn test_normal_左押下() {
+        // Cb=0+32=0x20, Cx=1+32=0x21, Cy=1+32=0x21
+        let bytes = encode_mouse_report(&rep(0, 0, 0, 0, MouseEventKind::Press), false);
+        assert_eq!(bytes.as_deref(), Some(b"\x1b[M\x20\x21\x21".as_slice()));
+    }
+
+    #[test]
+    fn test_normal_リリースはボタン3固定() {
+        // どのボタンの離上も Cb=3+32=0x23
+        let bytes = encode_mouse_report(&rep(0, 0, 0, 0, MouseEventKind::Release), false);
+        assert_eq!(bytes.as_deref(), Some(b"\x1b[M\x23\x21\x21".as_slice()));
+        let bytes_r = encode_mouse_report(&rep(2, 0, 0, 0, MouseEventKind::Release), false);
+        assert_eq!(bytes_r.as_deref(), Some(b"\x1b[M\x23\x21\x21".as_slice()));
+    }
+
+    #[test]
+    fn test_normal_修飾キー合成() {
+        // Ctrl+左: Cb=0+16+32=0x30
+        let ctrl = encode_mouse_report(&rep(0, 16, 0, 0, MouseEventKind::Press), false);
+        assert_eq!(ctrl.as_deref(), Some(b"\x1b[M\x30\x21\x21".as_slice()));
+        // Alt+左: Cb=0+8+32=0x28
+        let alt = encode_mouse_report(&rep(0, 8, 0, 0, MouseEventKind::Press), false);
+        assert_eq!(alt.as_deref(), Some(b"\x1b[M\x28\x21\x21".as_slice()));
+    }
+
+    #[test]
+    fn test_normal_左ドラッグはmotionビット付き() {
+        // 左ドラッグ @(col0=4,row0=2): Cb=0+32(motion)+32=0x40, Cx=5+32=0x25, Cy=3+32=0x23
+        let bytes = encode_mouse_report(&rep(0, 0, 4, 2, MouseEventKind::Motion), false);
+        assert_eq!(bytes.as_deref(), Some(b"\x1b[M\x40\x25\x23".as_slice()));
+    }
+
+    #[test]
+    fn test_normal_ホイール上() {
+        // ホイール上: Cb=64+32=0x60
+        let bytes = encode_mouse_report(&rep(64, 0, 0, 0, MouseEventKind::Press), false);
+        assert_eq!(bytes.as_deref(), Some(b"\x1b[M\x60\x21\x21".as_slice()));
+    }
+
+    #[test]
+    fn test_normal_座標223超は破棄222は成功() {
+        // col0=223 (=1-based 224) は上限223超 → None
+        assert_eq!(encode_mouse_report(&rep(0, 0, 223, 0, MouseEventKind::Press), false), None);
+        assert_eq!(encode_mouse_report(&rep(0, 0, 0, 223, MouseEventKind::Press), false), None);
+        // col0=222 (=1-based 223, byte 255) は境界内 → Some
+        let ok = encode_mouse_report(&rep(0, 0, 222, 0, MouseEventKind::Press), false);
+        assert_eq!(ok.as_deref(), Some(b"\x1b[M\x20\xff\x21".as_slice()));
+    }
+
+    #[test]
+    fn test_sgr_左押下と離上() {
+        let press = encode_mouse_report(&rep(0, 0, 0, 0, MouseEventKind::Press), true);
+        assert_eq!(press.as_deref(), Some(b"\x1b[<0;1;1M".as_slice()));
+        // SGR の離上は末尾 m・実ボタン番号を保持
+        let release = encode_mouse_report(&rep(0, 0, 0, 0, MouseEventKind::Release), true);
+        assert_eq!(release.as_deref(), Some(b"\x1b[<0;1;1m".as_slice()));
+        let release_r = encode_mouse_report(&rep(2, 0, 0, 0, MouseEventKind::Release), true);
+        assert_eq!(release_r.as_deref(), Some(b"\x1b[<2;1;1m".as_slice()));
+    }
+
+    #[test]
+    fn test_sgr_修飾とドラッグとホイール() {
+        // Ctrl+左: Cb=16
+        assert_eq!(
+            encode_mouse_report(&rep(0, 16, 0, 0, MouseEventKind::Press), true).as_deref(),
+            Some(b"\x1b[<16;1;1M".as_slice())
+        );
+        // 左ドラッグ @(4,2): Cb=0+32=32
+        assert_eq!(
+            encode_mouse_report(&rep(0, 0, 4, 2, MouseEventKind::Motion), true).as_deref(),
+            Some(b"\x1b[<32;5;3M".as_slice())
+        );
+        // ホイール上: Cb=64、末尾 M
+        assert_eq!(
+            encode_mouse_report(&rep(64, 0, 0, 0, MouseEventKind::Press), true).as_deref(),
+            Some(b"\x1b[<64;1;1M".as_slice())
+        );
+    }
+
+    #[test]
+    fn test_sgr_は223超でも破棄しない() {
+        // SGR は 10進で上限なし
+        let bytes = encode_mouse_report(&rep(0, 0, 300, 500, MouseEventKind::Press), true);
+        assert_eq!(bytes.as_deref(), Some(b"\x1b[<0;301;501M".as_slice()));
+    }
+
+    #[test]
+    fn test_ボタン無しモーションはコード35相当() {
+        // 1003 のボタン無し移動: button=3, motion → Cb=3+32=35
+        assert_eq!(
+            encode_mouse_report(&rep(3, 0, 0, 0, MouseEventKind::Motion), true).as_deref(),
+            Some(b"\x1b[<35;1;1M".as_slice())
+        );
+        // Normal では byte=32+35=0x43
+        assert_eq!(
+            encode_mouse_report(&rep(3, 0, 0, 0, MouseEventKind::Motion), false).as_deref(),
+            Some(b"\x1b[M\x43\x21\x21".as_slice())
+        );
     }
 }
