@@ -173,16 +173,9 @@ impl App {
         self.active().write_pty(data)
     }
 
-    pub fn screen_text(&self) -> String {
-        self.active().term.screen_text()
-    }
-
-    pub fn screen_text_utf16_len(&self) -> usize {
-        self.active().term.screen_text_utf16_len()
-    }
-
-    pub fn cursor_acp(&self) -> usize {
-        self.active().term.cursor_acp()
+    /// TSF に見せる文書（UTF-16）を `out` に書き出し、カーソル ACP を返す。
+    pub fn screen_text_utf16(&self, out: &mut Vec<u16>) -> usize {
+        self.active().term.screen_text_utf16(out)
     }
 
     pub fn acp_to_grid(&self, acp: usize) -> (usize, usize) {

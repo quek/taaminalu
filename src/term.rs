@@ -130,75 +130,91 @@ impl TermWrapper {
         result
     }
 
-    /// 全画面テキスト取得（wide char spacer をスキップ、行末トリムなし）
-    /// 各行は固定長ではなく、spacer スキップ後の実文字 + '\n' で構成
-    pub fn screen_text(&self) -> String {
+    /// 全画面テキストを UTF-16 で `out` に書き出し、カーソル位置の ACP を返す。
+    ///
+    /// ACP の単位は **UTF-16 コードユニット**。`GetText` / `GetEndACP` が扱う単位と
+    /// 同じにしないと、非 BMP 文字（絵文字等）が画面にあるだけで TSF に見せる文書と
+    /// カーソル位置がずれる。テキストと ACP を 1 パスで同時に作ることで、
+    /// 単位のずれを構造的に起こせないようにしている。
+    ///
+    /// 各行は wide char spacer（全角文字の 2 セル目）をスキップした実文字の列で、
+    /// 行間は '\n' で連結する（行末トリムはしない）。
+    pub fn screen_text_utf16(&self, out: &mut Vec<u16>) -> usize {
         let grid = self.term.grid();
         let cols = grid.columns();
         let lines = grid.screen_lines();
-        let mut text = String::new();
+        let (cursor_row, cursor_col) = self.cursor_cell();
+
+        out.clear();
+        let mut cursor_acp = None;
+        let mut buf = [0u16; 2];
 
         for line_idx in 0..lines {
             let row = &grid[Line(line_idx as i32)];
             for col in 0..cols {
+                if cursor_acp.is_none() && line_idx == cursor_row && col == cursor_col {
+                    cursor_acp = Some(out.len());
+                }
                 let cell = &row[Column(col)];
-                // wide char spacer (全角文字の2セル目) はスキップ
                 if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
                     continue;
                 }
-                text.push(cell.c);
+                out.extend_from_slice(cell.c.encode_utf16(&mut buf));
+            }
+            // カーソルが行末（col == cols）にある場合は行の終端が ACP
+            if cursor_acp.is_none() && line_idx == cursor_row {
+                cursor_acp = Some(out.len());
             }
             if line_idx + 1 < lines {
-                text.push('\n');
+                out.push(u16::from(b'\n'));
             }
         }
-        text
+
+        // カーソル行が画面外だった場合は末尾に丸める
+        cursor_acp.unwrap_or(out.len())
     }
 
-    /// screen_text の UTF-16 長を String を作らずに計算
-    pub fn screen_text_utf16_len(&self) -> usize {
+    /// カーソルのセル座標 (row, col)。wide char spacer 上なら本体セルにスナップする。
+    fn cursor_cell(&self) -> (usize, usize) {
         let grid = self.term.grid();
-        let cols = grid.columns();
-        let lines = grid.screen_lines();
-        let mut len = 0usize;
-        for line_idx in 0..lines {
-            let row = &grid[Line(line_idx as i32)];
-            for col in 0..cols {
-                let cell = &row[Column(col)];
-                if !cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
-                    len += cell.c.len_utf16();
-                }
-            }
-            if line_idx + 1 < lines {
-                len += 1;
+        let (row, mut col) = self.cursor_pos();
+        if col > 0 && col < grid.columns() && row < grid.screen_lines() {
+            let cell = &grid[Line(row as i32)][Column(col)];
+            if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                col -= 1;
             }
         }
-        len
+        (row, col)
     }
 
-    /// グリッド座標 (row, col) を ACP (screen_text 内のオフセット) に変換
+    /// グリッド座標 (row, col) を ACP（UTF-16 コードユニット単位）に変換
     pub fn grid_to_acp(&self, target_row: usize, target_col: usize) -> usize {
         let grid = self.term.grid();
         let cols = grid.columns();
+        let lines = grid.screen_lines();
         let mut acp = 0usize;
 
-        for line_idx in 0..target_row {
+        for line_idx in 0..target_row.min(lines) {
             let row = &grid[Line(line_idx as i32)];
             for col in 0..cols {
                 let cell = &row[Column(col)];
                 if !cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
-                    acp += 1;
+                    acp += cell.c.len_utf16();
                 }
             }
             acp += 1; // '\n'
         }
 
+        if target_row >= lines {
+            return acp;
+        }
+
         // target_row の中で target_col まで
         let row = &grid[Line(target_row as i32)];
-        for col in 0..target_col {
+        for col in 0..target_col.min(cols) {
             let cell = &row[Column(col)];
             if !cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
-                acp += 1;
+                acp += cell.c.len_utf16();
             }
         }
 
@@ -216,25 +232,7 @@ impl TermWrapper {
         self.term.mode().contains(TermMode::SHOW_CURSOR)
     }
 
-    /// カーソル位置の ACP
-    /// ACP は文字間の位置（カーソルが N 番目の文字の前にいる = ACP N）
-    /// wide char spacer セルの場合のみ本体セルにスナップ
-    pub fn cursor_acp(&self) -> usize {
-        let grid = self.term.grid();
-        let (row, mut col) = self.cursor_pos();
-
-        // wide char spacer 上にいる場合、本体セルにスナップ
-        if col > 0 {
-            let cell = &grid[Line(row as i32)][Column(col)];
-            if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
-                col -= 1;
-            }
-        }
-
-        self.grid_to_acp(row, col)
-    }
-
-    /// ACP をグリッド座標 (row, col) に逆変換
+    /// ACP（UTF-16 コードユニット単位）をグリッド座標 (row, col) に逆変換
     pub fn acp_to_grid(&self, target_acp: usize) -> (usize, usize) {
         let grid = self.term.grid();
         let cols = grid.columns();
@@ -244,16 +242,19 @@ impl TermWrapper {
         for line_idx in 0..lines {
             let row = &grid[Line(line_idx as i32)];
             for col in 0..cols {
-                if acp == target_acp {
+                let cell = &row[Column(col)];
+                // spacer 位置は本体セルに含まれるので返さない
+                if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                    continue;
+                }
+                // 非 BMP 文字では acp が 2 ずつ進むため == ではなく >= で判定する
+                if acp >= target_acp {
                     return (line_idx, col);
                 }
-                let cell = &row[Column(col)];
-                if !cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
-                    acp += 1;
-                }
+                acp += cell.c.len_utf16();
             }
             // '\n' のカウント
-            if acp == target_acp {
+            if acp >= target_acp {
                 return (line_idx, cols);
             }
             acp += 1; // '\n'
