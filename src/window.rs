@@ -21,9 +21,11 @@ use windows::Win32::UI::Input::Ime::{
     ImmGetContext, ImmReleaseContext, ImmSetCandidateWindow, ImmSetCompositionWindow,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::app::{App, Selection, SelectionMode};
+use crate::dnd::format_dropped_paths;
 use crate::input::{build_key_sequence, get_modifiers, mouse_modifier_bits};
 use crate::pty::{ShellType, get_wsl_distros};
 use crate::render::TabBarHitResult;
@@ -408,6 +410,8 @@ unsafe extern "system" fn wnd_proc(
                 // フレーム駆動の再描画タイマーを起動（16ms ≒ 60fps）。
                 // PTY出力ごとの即時再描画ではなく、このタイマーが dirty を見て合体描画する。
                 let _ = SetTimer(Some(hwnd), TIMER_ID_FRAME, 16, None);
+                // ファイルのドロップを受け付ける（WM_DROPFILES が届くようになる）
+                DragAcceptFiles(hwnd, true);
             }
             LRESULT(0)
         }
@@ -822,6 +826,20 @@ unsafe extern "system" fn wnd_proc(
             }
             LRESULT(0)
         }
+        WM_DROPFILES => {
+            let hdrop = HDROP(wparam.0 as *mut core::ffi::c_void);
+            let paths = unsafe { query_dropped_paths(hdrop) };
+            unsafe { DragFinish(hdrop) };
+            if let Some(app) = get_app(hwnd) {
+                let mut app = app.lock().unwrap();
+                let text = format_dropped_paths(&paths, &app.active().shell_type);
+                if !text.is_empty() {
+                    app.scroll_to_bottom();
+                    let _ = app.write_pty(text.as_bytes());
+                }
+            }
+            LRESULT(0)
+        }
         WM_DEFERRED_PTY_WRITE => {
             send_deferred_pty_chunk(hwnd);
             LRESULT(0)
@@ -1048,6 +1066,33 @@ fn close_tab_at(hwnd: HWND, index: usize) {
     } else {
         repaint(hwnd);
     }
+}
+
+// --- ドラッグ&ドロップ ---
+
+/// `HDROP` からドロップされた全ファイルの絶対パスを取り出す。
+///
+/// 呼び出し側で `DragFinish` すること。
+unsafe fn query_dropped_paths(hdrop: HDROP) -> Vec<String> {
+    // ifile = 0xFFFFFFFF はファイル数を返す
+    let count = unsafe { DragQueryFileW(hdrop, u32::MAX, None) };
+    // count は外部から来た値なので with_capacity で先に確保しない
+    let mut paths = Vec::new();
+    for i in 0..count {
+        // 返るのは NUL 終端を含まない文字数。バッファに NUL 分の余裕がないと
+        // DragQueryFileW は無警告で末尾を切り捨てるため +1 する。
+        let len = unsafe { DragQueryFileW(hdrop, i, None) } as usize;
+        if len == 0 {
+            continue;
+        }
+        let mut buf = vec![0u16; len + 1];
+        let copied = unsafe { DragQueryFileW(hdrop, i, Some(&mut buf)) } as usize;
+        if copied == 0 || copied > len {
+            continue;
+        }
+        paths.push(String::from_utf16_lossy(&buf[..copied]));
+    }
+    paths
 }
 
 // --- クリップボード ---

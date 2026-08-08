@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 
 mod app;
+mod dnd;
 mod input;
 mod pty;
 mod render;
