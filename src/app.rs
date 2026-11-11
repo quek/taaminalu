@@ -7,6 +7,7 @@ use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 use crate::pty::ShellType;
 use crate::render::Renderer;
 use crate::tab::{Tab, TabId};
+use crate::window::{encode_mouse_report, MouseEventKind, MouseReport};
 
 /// 選択モード
 #[derive(Clone, Copy, PartialEq)]
@@ -73,6 +74,71 @@ impl Selection {
     }
 }
 
+/// マウスレポートで押下を報告済みのボタン。
+///
+/// 押下を報告したボタンの離上は、Shift・タブバー上・ウィンドウ外でも必ず同じタブへ報告する
+/// （WezTerm/WT と同じ。離上が欠けるとアプリ側に押下中状態が残る）。
+/// ボタン番号は 0=左, 1=中, 2=右。
+#[derive(Default)]
+pub struct ReportedButtons {
+    /// bit0=左, bit1=中, bit2=右
+    mask: u8,
+    /// 押下を報告したタブ
+    tab: Option<TabId>,
+    /// 最後に報告したセル (row, col)。離上を合成するときの座標に使う。
+    last_cell: (usize, usize),
+}
+
+impl ReportedButtons {
+    /// 押下を報告したことを記録する
+    pub fn press(&mut self, button: u8, tab: TabId, cell: (usize, usize)) {
+        self.mask |= Self::bit(button);
+        self.tab = Some(tab);
+        self.last_cell = cell;
+    }
+
+    /// 押下中のモーション報告でセルを更新する
+    pub fn moved(&mut self, cell: (usize, usize)) {
+        self.last_cell = cell;
+    }
+
+    /// 離上。押下を報告済みならそのタブを返し、記録から外す。未報告なら None。
+    pub fn release(&mut self, button: u8) -> Option<TabId> {
+        let bit = Self::bit(button);
+        if self.mask & bit == 0 {
+            return None;
+        }
+        self.mask &= !bit;
+        let tab = self.tab;
+        if self.mask == 0 {
+            self.tab = None;
+        }
+        tab
+    }
+
+    /// 押下中のボタン（ドラッグ中）。報告先タブと、モーションに使うボタン（左 > 中 > 右）。
+    pub fn held(&self) -> Option<(TabId, u8)> {
+        let button = (0..3u8).find(|&b| self.mask & Self::bit(b) != 0)?;
+        Some((self.tab?, button))
+    }
+
+    /// 全ボタンを取り出してクリアする（キャプチャ・フォーカス喪失時の離上合成用）。
+    /// 戻り値: (タブ, ボタンのビットマスク, 最後のセル)
+    pub fn take_all(&mut self) -> Option<(TabId, u8, (usize, usize))> {
+        let mask = std::mem::take(&mut self.mask);
+        let tab = self.tab.take()?;
+        (mask != 0).then_some((tab, mask, self.last_cell))
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.mask == 0
+    }
+
+    fn bit(button: u8) -> u8 {
+        1u8.checked_shl(u32::from(button)).unwrap_or(0)
+    }
+}
+
 /// アプリケーション全体の状態
 pub struct App {
     pub tabs: Vec<Tab>,
@@ -86,6 +152,12 @@ pub struct App {
     /// マウスレポートで直前に報告したセル (row, col)。
     /// モーション報告の間引き（同一セル内移動は送らない）に使う。ボタン離上で None にクリア。
     pub last_report_cell: Option<(usize, usize)>,
+    /// マウスレポートで押下を報告済みのボタン（離上を必ず対にする）
+    pub reported: ReportedButtons,
+    /// ウィンドウがキーボードフォーカスを持っているか（WM_SETFOCUS/WM_KILLFOCUS）
+    pub window_focused: bool,
+    /// 最後にフォーカスイン（ESC [ I）を通知したタブ。None = どのタブもフォーカスなし
+    focused_tab: Option<TabId>,
     /// アクティブタブに未描画の更新があるか。
     /// PTY リーダーがパース用ロック内で立て、UI スレッドの 16ms フレームタイマーが
     /// check-and-clear して再描画する（出力を 60fps に合体）。
@@ -103,6 +175,9 @@ impl App {
             drag_origin: None,
             last_click: None,
             last_report_cell: None,
+            reported: ReportedButtons::default(),
+            window_focused: false,
+            focused_tab: None,
             dirty: false,
         })
     }
@@ -153,13 +228,101 @@ impl App {
         }
     }
 
-    pub fn process_pty_output_for_tab(&mut self, tab_id: TabId, data: &[u8]) {
+    /// PTY 出力をパースする。端末応答が新たに溜まり、UI スレッドでの書き戻しが必要になったら true。
+    /// （PTY 読み取りスレッドから呼ばれるため、ここでは PTY に書かない。読み書きを別スレッドに保つ）
+    pub fn process_pty_output_for_tab(&mut self, tab_id: TabId, data: &[u8]) -> bool {
+        let cell_px = self.cell_size_px();
+        let mut needs_flush = false;
         if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
-            tab.process_pty_output(data);
+            needs_flush = tab.process_pty_output(data, cell_px);
         }
         // アクティブタブの出力なら再描画フラグを立てる（背景タブは描画しない＝既存挙動）
         if self.active_tab_id() == tab_id {
             self.dirty = true;
+        }
+        needs_flush
+    }
+
+    /// 溜まった端末応答を PTY に書き戻す（UI スレッドから呼ぶ）
+    pub fn flush_replies(&mut self, tab_id: TabId) -> io::Result<()> {
+        match self.tabs.iter_mut().find(|t| t.id == tab_id) {
+            Some(tab) => tab.flush_replies(),
+            None => Ok(()), // 応答の書き戻し前にタブが閉じられた
+        }
+    }
+
+    /// セルのピクセル寸法（CSI 14 t の応答用）
+    fn cell_size_px(&self) -> (u16, u16) {
+        let (w, h) = self.cell_size();
+        (w.round() as u16, h.round() as u16)
+    }
+
+    // --- マウスレポート・フォーカス報告 ---
+
+    /// 指定タブへマウスレポートを 1 件送る。
+    /// タブが閉じられた・マウスモードが解除された場合は送らない（シェルに生のバイトが入るため）。
+    /// 同一セル内のモーションは送らない（dedup）。
+    pub fn report_mouse(&mut self, tab_id: TabId, rep: &MouseReport) -> io::Result<()> {
+        let cell = (rep.row0, rep.col0);
+        if rep.kind == MouseEventKind::Motion && self.last_report_cell == Some(cell) {
+            return Ok(());
+        }
+        let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) else {
+            return Ok(());
+        };
+        if !tab.term.is_mouse_reporting() {
+            return Ok(());
+        }
+        if let Some(bytes) = encode_mouse_report(rep, tab.term.is_sgr_mouse()) {
+            tab.write_pty(&bytes)?;
+        }
+        self.last_report_cell = Some(cell);
+        Ok(())
+    }
+
+    /// 押下を報告済みの全ボタンの離上を合成して送る（キャプチャ喪失・フォーカス喪失・タブ切替時。
+    /// WezTerm と同じく、アプリ側に押下中状態が残らないようにする）
+    pub fn release_reported_buttons(&mut self) -> io::Result<()> {
+        let Some((tab_id, mask, (row0, col0))) = self.reported.take_all() else {
+            return Ok(());
+        };
+        let mut result = Ok(());
+        for button in (0..3u8).filter(|b| mask & (1 << b) != 0) {
+            // 合成した離上の修飾ビットは 0（実際のキー状態とは無関係なため）
+            let rep = MouseReport { button, mods: 0, col0, row0, kind: MouseEventKind::Release };
+            result = result.and(self.report_mouse(tab_id, &rep));
+        }
+        self.last_report_cell = None;
+        result
+    }
+
+    /// フォーカス報告（ESC [ I / ESC [ O）を「ウィンドウのフォーカス × アクティブタブ」に合わせる。
+    /// ウィンドウのフォーカス変化・タブ切替・タブ追加/削除の後に呼ぶ。
+    /// フォーカスを失うタブには、押下中ボタンの離上を先に送る。
+    pub fn sync_focus(&mut self) -> io::Result<()> {
+        let desired = self.window_focused.then(|| self.active_tab_id());
+        if desired == self.focused_tab {
+            return Ok(());
+        }
+        let mut result = Ok(());
+        if let Some(old) = self.focused_tab {
+            result = result.and(self.release_reported_buttons());
+            result = result.and(self.write_focus_report(old, false));
+        }
+        if let Some(new) = desired {
+            result = result.and(self.write_focus_report(new, true));
+        }
+        self.focused_tab = desired;
+        result
+    }
+
+    fn write_focus_report(&self, tab_id: TabId, focused: bool) -> io::Result<()> {
+        let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) else {
+            return Ok(()); // 閉じられたタブ
+        };
+        match tab.term.focus_report(focused) {
+            Some(seq) => tab.write_pty(seq).map(|_| ()),
+            None => Ok(()),
         }
     }
 
@@ -201,6 +364,7 @@ impl App {
         let id = tab.id;
         self.tabs.push(tab);
         self.active_tab = self.tabs.len() - 1;
+        self.sync_focus_after_tab_change();
         Ok(id)
     }
 
@@ -216,13 +380,22 @@ impl App {
         if self.active_tab >= self.tabs.len() {
             self.active_tab = self.tabs.len() - 1;
         }
+        self.sync_focus_after_tab_change();
         false
     }
 
     pub fn switch_tab(&mut self, index: usize) {
         if index < self.tabs.len() {
             self.active_tab = index;
+            self.sync_focus_after_tab_change();
         }
+    }
+
+    /// タブ構成の変更後にフォーカス報告を同期する。
+    /// 書き込み失敗は PTY の終了を意味し、PTY 読み取りスレッドが EOF を検出して
+    /// WM_TAB_CLOSED でタブを閉じるため、ここでは追加の処理をしない。
+    fn sync_focus_after_tab_change(&mut self) {
+        let _ = self.sync_focus();
     }
 
     pub fn find_tab_index(&self, id: TabId) -> Option<usize> {
@@ -266,6 +439,56 @@ mod tests {
             mode: SelectionMode::Normal,
             origin_word: None,
         }
+    }
+
+    // --- ReportedButtons（マウスレポートの押下・離上の対応付け）---
+
+    #[test]
+    fn test_報告した押下の離上は報告先タブへ返る() {
+        let mut b = ReportedButtons::default();
+        b.press(0, 7, (3, 4));
+        assert_eq!(b.held(), Some((7, 0)), "ドラッグ中");
+        assert_eq!(b.release(0), Some(7), "離上は押下を報告したタブへ");
+        assert!(b.is_empty(), "離上後は空");
+        assert_eq!(b.release(0), None, "二重の離上は報告しない");
+    }
+
+    #[test]
+    fn test_押下を報告していないボタンの離上は報告しない() {
+        // Shift 押下でローカル選択になった押下などは報告対象外
+        let mut b = ReportedButtons::default();
+        assert_eq!(b.release(0), None);
+        b.press(0, 1, (0, 0));
+        assert_eq!(b.release(2), None, "右は押下を報告していない");
+        assert_eq!(b.held(), Some((1, 0)), "左はまだ押下中");
+    }
+
+    #[test]
+    fn test_複数ボタン押下中のモーションは左_中_右の優先で選ぶ() {
+        let cases: [(&[u8], u8); 4] = [
+            (&[2], 2),
+            (&[1, 2], 1),
+            (&[2, 0], 0),
+            (&[0, 1, 2], 0),
+        ];
+        for (pressed, expected) in cases {
+            let mut b = ReportedButtons::default();
+            for &button in pressed {
+                b.press(button, 1, (0, 0));
+            }
+            assert_eq!(b.held(), Some((1, expected)), "pressed={pressed:?}");
+        }
+    }
+
+    #[test]
+    fn test_キャプチャ喪失時は全ボタンを最後のセル座標で取り出す() {
+        let mut b = ReportedButtons::default();
+        b.press(0, 5, (1, 1));
+        b.press(2, 5, (1, 2));
+        b.moved((9, 30));
+        assert_eq!(b.take_all(), Some((5, 0b101, (9, 30))));
+        assert!(b.is_empty());
+        assert_eq!(b.take_all(), None, "取り出し後は空");
     }
 
     // --- viewport_contains ---

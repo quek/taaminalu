@@ -84,6 +84,9 @@ fn save_geometry(hwnd: HWND) {
 pub const WM_TAB_CLOSED: u32 = WM_USER + 2;
 /// カスタムメッセージ: 遅延 PTY 書き込み (composition 終了後)
 pub const WM_DEFERRED_PTY_WRITE: u32 = WM_USER + 3;
+/// カスタムメッセージ: 端末応答を PTY に書き戻す (WPARAM = TabId)。
+/// PTY 読み取りスレッドからは書かず、UI スレッドで書く（読み書きを別スレッドに保つ）
+pub const WM_FLUSH_TERM_REPLIES: u32 = WM_USER + 4;
 /// タイマー ID: バックスペース遅延送信用
 const TIMER_ID_DEFERRED_PTY: usize = 1;
 /// タイマー ID: フレーム駆動再描画用（16ms ≒ 60fps で再描画/TSF通知を合体）
@@ -347,8 +350,18 @@ pub(crate) fn start_pty_reader(
                 Ok(()) => {
                     let n = bytes_read as usize;
                     let mut app_lock = app.lock().unwrap();
-                    app_lock.process_pty_output_for_tab(tab_id, &buf[..n]);
+                    let needs_flush = app_lock.process_pty_output_for_tab(tab_id, &buf[..n]);
                     drop(app_lock);
+                    if needs_flush {
+                        unsafe {
+                            let _ = PostMessageW(
+                                Some(hwnd),
+                                WM_FLUSH_TERM_REPLIES,
+                                WPARAM(tab_id as usize),
+                                LPARAM(0),
+                            );
+                        }
+                    }
                     // 再描画は UI スレッドの 16ms フレームタイマーが dirty を見て合体実行する。
                     // ここで PostMessage はしない（大量出力時のメッセージ氾濫を防ぐ）。
                 }
@@ -421,6 +434,27 @@ unsafe extern "system" fn wnd_proc(
             with_tsf(hwnd, |ctx| {
                 unsafe { let _ = ctx.thread_mgr.SetFocus(&ctx.doc_mgr); }
             });
+            set_window_focus(hwnd, true);
+            LRESULT(0)
+        }
+        WM_KILLFOCUS => {
+            // 押下中ボタンの離上を合成し、フォーカスアウト（ESC [ O）を報告する
+            set_window_focus(hwnd, false);
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_CAPTURECHANGED => {
+            // マウスキャプチャを失った（ウィンドウ外で離上を受け取れない）→ 押下中ボタンの離上を合成
+            if let Some(app) = get_app(hwnd) {
+                let result = app.lock().unwrap().release_reported_buttons();
+                ignore_pty_write_error(result);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_FLUSH_TERM_REPLIES => {
+            if let Some(app) = get_app(hwnd) {
+                let result = app.lock().unwrap().flush_replies(wparam.0 as TabId);
+                ignore_pty_write_error(result);
+            }
             LRESULT(0)
         }
         WM_IME_STARTCOMPOSITION => {
@@ -534,7 +568,7 @@ unsafe extern "system" fn wnd_proc(
                 let mut app = app.lock().unwrap();
                 // マウスモード有効時はレポートを送りローカル選択はしない
                 if in_mouse_report_mode(&app, py) {
-                    send_mouse_report(&mut app, px, py, 0, MouseEventKind::Press);
+                    report_press(&mut app, px, py, 0);
                     drop(app);
                     unsafe { SetCapture(hwnd); } // ドラッグ移動・離上を受け取るため
                     return LRESULT(0);
@@ -595,20 +629,25 @@ unsafe extern "system" fn wnd_proc(
                 let mut app = app.lock().unwrap();
                 let px = (lparam.0 & 0xFFFF) as i16;
                 let py = ((lparam.0 >> 16) & 0xFFFF) as i16;
-                // マウスモード有効時はモーション報告（1002=ボタン押下中/1003=常時）
-                if in_mouse_report_mode(&app, py) {
-                    // wparam の MK_* フラグでボタン押下状態を判定
-                    let mk = wparam.0;
-                    let lmb = mk & 0x0001 != 0; // MK_LBUTTON
-                    let rmb = mk & 0x0002 != 0; // MK_RBUTTON
-                    let mmb = mk & 0x0010 != 0; // MK_MBUTTON
-                    let any_button = lmb || rmb || mmb;
-                    let should_report = (app.active().term.is_mouse_drag() && any_button)
-                        || app.active().term.is_mouse_motion();
+                // 押下を報告済みのドラッグ中: Shift・タブバー上・ウィンドウ外でも
+                // 押下を報告したタブへモーションを報告する（座標はグリッド内にクランプ）
+                if let Some((tab_id, button)) = app.reported.held() {
+                    let should_report = app.tabs.iter().find(|t| t.id == tab_id)
+                        .is_some_and(|t| t.term.is_mouse_drag() || t.term.is_mouse_motion());
                     if should_report {
-                        // ボタン基本コード（無し=3 → encode 側で motion ビット +32 → 35）
-                        let button = if lmb { 0 } else if mmb { 1 } else if rmb { 2 } else { 3 };
-                        send_mouse_report(&mut app, px, py, button, MouseEventKind::Motion);
+                        let cell = send_mouse_report(&mut app, tab_id, px, py, button, MouseEventKind::Motion);
+                        app.reported.moved(cell);
+                    }
+                    return LRESULT(0);
+                }
+                // ボタン無しのモーション報告（1003=常時）。
+                // 押下が報告されていないボタンが押されている＝ローカル選択のドラッグ中なので報告しない。
+                let any_button = wparam.0 & (0x0001 | 0x0002 | 0x0010) != 0; // MK_LBUTTON | MK_RBUTTON | MK_MBUTTON
+                if !any_button && in_mouse_report_mode(&app, py) {
+                    if app.active().term.is_mouse_motion() {
+                        // ボタン基本コード 3（encode 側で motion ビット +32 → 35）
+                        let tab_id = app.active_tab_id();
+                        send_mouse_report(&mut app, tab_id, px, py, 3, MouseEventKind::Motion);
                     }
                     return LRESULT(0);
                 }
@@ -676,14 +715,13 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_LBUTTONUP => {
-            unsafe { let _ = ReleaseCapture(); }
             let px = (lparam.0 & 0xFFFF) as i16;
             let py = ((lparam.0 >> 16) & 0xFFFF) as i16;
             if let Some(app) = get_app(hwnd) {
                 let mut app = app.lock().unwrap();
-                if in_mouse_report_mode(&app, py) {
-                    send_mouse_report(&mut app, px, py, 0, MouseEventKind::Release);
-                    app.last_report_cell = None; // ドラッグ終了
+                if report_release(&mut app, px, py, 0) {
+                    drop(app);
+                    release_capture_if_idle(hwnd);
                     return LRESULT(0);
                 }
                 app.drag_origin = None;
@@ -702,6 +740,7 @@ unsafe extern "system" fn wnd_proc(
                     app.selection = None;
                 }
             }
+            release_capture_if_idle(hwnd);
             LRESULT(0)
         }
         WM_MBUTTONDOWN => {
@@ -710,7 +749,7 @@ unsafe extern "system" fn wnd_proc(
             if let Some(app) = get_app(hwnd) {
                 let mut app = app.lock().unwrap();
                 if in_mouse_report_mode(&app, py) {
-                    send_mouse_report(&mut app, px, py, 1, MouseEventKind::Press);
+                    report_press(&mut app, px, py, 1);
                     drop(app);
                     unsafe { SetCapture(hwnd); }
                     return LRESULT(0);
@@ -721,16 +760,8 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_MBUTTONUP => {
-            unsafe { let _ = ReleaseCapture(); }
-            let px = (lparam.0 & 0xFFFF) as i16;
-            let py = ((lparam.0 >> 16) & 0xFFFF) as i16;
-            if let Some(app) = get_app(hwnd) {
-                let mut app = app.lock().unwrap();
-                if in_mouse_report_mode(&app, py) {
-                    send_mouse_report(&mut app, px, py, 1, MouseEventKind::Release);
-                    app.last_report_cell = None;
-                    return LRESULT(0);
-                }
+            if handle_report_button_up(hwnd, lparam, 1) {
+                return LRESULT(0);
             }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
@@ -740,7 +771,7 @@ unsafe extern "system" fn wnd_proc(
             if let Some(app) = get_app(hwnd) {
                 let mut app = app.lock().unwrap();
                 if in_mouse_report_mode(&app, py) {
-                    send_mouse_report(&mut app, px, py, 2, MouseEventKind::Press);
+                    report_press(&mut app, px, py, 2);
                     drop(app);
                     unsafe { SetCapture(hwnd); }
                     return LRESULT(0);
@@ -750,16 +781,8 @@ unsafe extern "system" fn wnd_proc(
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_RBUTTONUP => {
-            unsafe { let _ = ReleaseCapture(); }
-            let px = (lparam.0 & 0xFFFF) as i16;
-            let py = ((lparam.0 >> 16) & 0xFFFF) as i16;
-            if let Some(app) = get_app(hwnd) {
-                let mut app = app.lock().unwrap();
-                if in_mouse_report_mode(&app, py) {
-                    send_mouse_report(&mut app, px, py, 2, MouseEventKind::Release);
-                    app.last_report_cell = None;
-                    return LRESULT(0);
-                }
+            if handle_report_button_up(hwnd, lparam, 2) {
+                return LRESULT(0);
             }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
@@ -1251,20 +1274,68 @@ fn in_mouse_report_mode(app: &App, py: i16) -> bool {
     (py as f32) >= grid_y
 }
 
-/// マウスレポートを 1 件送信する。クライアント座標 (px, py)。
-/// モーションは同一セルなら送らない（dedup）。呼び出し側は事前に in_mouse_report_mode を確認すること。
-fn send_mouse_report(app: &mut App, px: i16, py: i16, button: u8, kind: MouseEventKind) {
+/// マウスレポートを 1 件、指定タブへ送信する。クライアント座標 (px, py) はグリッド内にクランプする
+/// （キャプチャ中のウィンドウ外・タブバー上でも端のセルとして報告。WT/Alacritty と同じ）。
+/// 報告したセル (row, col) を返す。
+fn send_mouse_report(app: &mut App, tab_id: TabId, px: i16, py: i16, button: u8, kind: MouseEventKind) -> (usize, usize) {
     let (row0, col0) = app.screen_to_grid(px as f32, py as f32);
-    if kind == MouseEventKind::Motion && app.last_report_cell == Some((row0, col0)) {
-        return; // 同一セル内の移動は報告しない
-    }
     let mods = mouse_modifier_bits(&get_modifiers());
-    let sgr = app.active().term.is_sgr_mouse();
     let rep = MouseReport { button, mods, col0, row0, kind };
-    if let Some(bytes) = encode_mouse_report(&rep, sgr) {
-        let _ = app.write_pty(&bytes);
+    ignore_pty_write_error(app.report_mouse(tab_id, &rep));
+    (row0, col0)
+}
+
+/// 押下を報告し、離上を対にするために記録する。呼び出し側は事前に in_mouse_report_mode を確認すること。
+fn report_press(app: &mut App, px: i16, py: i16, button: u8) {
+    let tab_id = app.active_tab_id();
+    let cell = send_mouse_report(app, tab_id, px, py, button, MouseEventKind::Press);
+    app.reported.press(button, tab_id, cell);
+}
+
+/// 押下を報告済みのボタンなら、Shift・タブバー上・ウィンドウ外でも離上を報告して true。
+/// 押下を報告していなければ false（ローカル処理へ）。
+fn report_release(app: &mut App, px: i16, py: i16, button: u8) -> bool {
+    let Some(tab_id) = app.reported.release(button) else {
+        return false;
+    };
+    send_mouse_report(app, tab_id, px, py, button, MouseEventKind::Release);
+    app.last_report_cell = None; // ドラッグ終了
+    true
+}
+
+/// 中/右ボタンの離上。報告したら true（false なら DefWindowProc へ）。
+fn handle_report_button_up(hwnd: HWND, lparam: LPARAM, button: u8) -> bool {
+    let px = (lparam.0 & 0xFFFF) as i16;
+    let py = ((lparam.0 >> 16) & 0xFFFF) as i16;
+    let reported = get_app(hwnd)
+        .is_some_and(|app| report_release(&mut app.lock().unwrap(), px, py, button));
+    release_capture_if_idle(hwnd);
+    reported
+}
+
+/// 押下中のボタンが無ければマウスキャプチャを解放する。
+/// 離上の報告後・App のロック解放後に呼ぶこと。ReleaseCapture は同期的に WM_CAPTURECHANGED を送り、
+/// そのハンドラが App をロックして残りのボタンの離上を合成するため（先に呼ぶと二重報告・デッドロック）。
+fn release_capture_if_idle(hwnd: HWND) {
+    let idle = get_app(hwnd).is_none_or(|app| app.lock().unwrap().reported.is_empty());
+    if idle {
+        unsafe { let _ = ReleaseCapture(); }
     }
-    app.last_report_cell = Some((row0, col0));
+}
+
+/// ウィンドウのフォーカス変化を記録し、フォーカス報告（ESC [ I / ESC [ O）を同期する
+fn set_window_focus(hwnd: HWND, focused: bool) {
+    if let Some(app) = get_app(hwnd) {
+        let mut app = app.lock().unwrap();
+        app.window_focused = focused;
+        ignore_pty_write_error(app.sync_focus());
+    }
+}
+
+/// PTY への書き込み失敗は PTY（子プロセス）の終了を意味する。PTY 読み取りスレッドが EOF を検出して
+/// WM_TAB_CLOSED でタブを閉じるため、書き込み側では追加の処理をしない。
+fn ignore_pty_write_error(result: std::io::Result<()>) {
+    let _ = result;
 }
 
 #[cfg(test)]

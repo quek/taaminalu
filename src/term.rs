@@ -1,11 +1,13 @@
-use alacritty_terminal::event::{Event, EventListener};
+use std::sync::{Arc, Mutex};
+
+use alacritty_terminal::event::{Event, EventListener, WindowSize};
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::Config;
 use alacritty_terminal::term::Term;
 use alacritty_terminal::term::TermMode;
-use alacritty_terminal::vte::ansi::Processor;
+use alacritty_terminal::vte::ansi::{Processor, Rgb};
 
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
@@ -15,15 +17,38 @@ use windows::Win32::System::Memory::{
 };
 use windows::Win32::System::Ole::CF_UNICODETEXT;
 
+/// 端末応答（問い合わせへの返答）。alacritty_terminal が生成し、PTY に書き戻す。
+enum TermReply {
+    /// そのまま書き戻す文字列（DA, DSR, DECRQM, kitty キーボード問い合わせ等）
+    Text(String),
+    /// 色問い合わせ（OSC 4/10/11/12）。色インデックスと応答フォーマッタ。
+    Color(usize, Arc<dyn Fn(Rgb) -> String + Sync + Send>),
+    /// テキスト領域のピクセルサイズ問い合わせ（CSI 14 t）
+    TextAreaSize(Arc<dyn Fn(WindowSize) -> String + Sync + Send>),
+}
+
 /// alacritty_terminal のイベントリスナー
-/// OSC 52 (ClipboardStore) で Windows クリップボードに書き込む
-pub struct TermEventListener;
+/// - OSC 52 (ClipboardStore) で Windows クリップボードに書き込む
+/// - 端末応答を溜め、TermWrapper::drain_replies で取り出させる
+/// - ClipboardLoad（OSC 52 読み取り）には応答しない（Alacritty 既定の OnlyCopy と同じ。
+///   クリップボードの中身を端末内アプリに読ませない）
+pub struct TermEventListener {
+    replies: Arc<Mutex<Vec<TermReply>>>,
+}
 
 impl EventListener for TermEventListener {
     fn send_event(&self, event: Event) {
-        if let Event::ClipboardStore(_, text) = event {
-            set_clipboard_text(&text);
-        }
+        let reply = match event {
+            Event::ClipboardStore(_, text) => {
+                set_clipboard_text(&text);
+                return;
+            }
+            Event::PtyWrite(text) => TermReply::Text(text),
+            Event::ColorRequest(index, format) => TermReply::Color(index, format),
+            Event::TextAreaSizeRequest(format) => TermReply::TextAreaSize(format),
+            _ => return,
+        };
+        self.replies.lock().unwrap().push(reply);
     }
 }
 
@@ -72,22 +97,56 @@ impl Dimensions for TermSize {
 pub struct TermWrapper {
     term: Term<TermEventListener>,
     parser: Processor,
+    /// TermEventListener と共有する端末応答キュー
+    replies: Arc<Mutex<Vec<TermReply>>>,
 }
 
 impl TermWrapper {
     pub fn new(cols: usize, rows: usize) -> Self {
         let size = TermSize { cols, rows };
         let config = Config::default();
-        let term = Term::new(config, &size, TermEventListener);
+        let replies = Arc::new(Mutex::new(Vec::new()));
+        let listener = TermEventListener { replies: Arc::clone(&replies) };
+        let term = Term::new(config, &size, listener);
         Self {
             term,
             parser: Processor::new(),
+            replies,
         }
     }
 
     /// PTY から受信したバイト列を処理
     pub fn process(&mut self, bytes: &[u8]) {
         self.parser.advance(&mut self.term, bytes);
+    }
+
+    /// 溜まった端末応答をバイト列に変換して `out` に追記し、キューを空にする。
+    /// `cell_px` はセルのピクセル寸法 (幅, 高さ)。CSI 14 t の応答に使う。
+    pub fn drain_replies(&self, cell_px: (u16, u16), out: &mut Vec<u8>) {
+        let mut replies = self.replies.lock().unwrap();
+        for reply in replies.drain(..) {
+            let text = match reply {
+                TermReply::Text(text) => text,
+                // 描画と同じパレットで答える（taaminalu は OSC での色上書きを描画に反映しないため）
+                TermReply::Color(index, format) => format(crate::render::palette_rgb(index)),
+                TermReply::TextAreaSize(format) => format(WindowSize {
+                    num_lines: u16::try_from(self.screen_lines()).unwrap_or(u16::MAX),
+                    num_cols: u16::try_from(self.columns()).unwrap_or(u16::MAX),
+                    cell_width: cell_px.0,
+                    cell_height: cell_px.1,
+                }),
+            };
+            out.extend_from_slice(text.as_bytes());
+        }
+    }
+
+    /// フォーカス変化の報告シーケンス（DECSET 1004 有効時のみ）。
+    /// focused=true で `ESC [ I`、false で `ESC [ O`。
+    pub fn focus_report(&self, focused: bool) -> Option<&'static [u8]> {
+        if !self.term.mode().contains(TermMode::FOCUS_IN_OUT) {
+            return None;
+        }
+        Some(if focused { b"\x1b[I" } else { b"\x1b[O" })
     }
 
     /// 選択範囲のテキストを抽出
@@ -410,6 +469,72 @@ mod tests {
             let line = format!("line {i}\r\n");
             term.process(line.as_bytes());
         }
+    }
+
+    // --- 端末応答（PtyWrite / ColorRequest / TextAreaSizeRequest）---
+
+    /// 80x24、セル 9x18px の端末に `input` を流し、PTY へ書き戻す応答を返す
+    fn replies_for(input: &[u8]) -> String {
+        let mut term = TermWrapper::new(80, 24);
+        term.process(input);
+        let mut out = Vec::new();
+        term.drain_replies((9, 18), &mut out);
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn test_端末問い合わせに応答を返す() {
+        let cases: [(&[u8], &str); 9] = [
+            (b"\x1b[c", "\x1b[?6c"),                                    // DA1
+            (b"\x1b[6n", "\x1b[1;1R"),                                   // DSR カーソル位置
+            (b"\x1b[18t", "\x1b[8;24;80t"),                              // テキスト領域（文字数）
+            (b"\x1b[?1003h\x1b[?1003$p", "\x1b[?1003;1$y"),              // DECRQM
+            (b"\x1b]10;?\x07", "\x1b]10;rgb:cccc/cccc/cccc\x07"),        // 前景色
+            (b"\x1b]11;?\x07", "\x1b]11;rgb:0c0c/0c0c/0c0c\x07"),        // 背景色
+            (b"\x1b]12;?\x07", "\x1b]12;rgb:cccc/cccc/cccc\x07"),        // カーソル色
+            (b"\x1b]4;1;?\x07", "\x1b]4;1;rgb:c5c5/0f0f/1f1f\x07"),      // パレット 1 (Red)
+            (b"\x1b[14t", "\x1b[4;432;720t"),                            // テキスト領域（px）= 24*18, 80*9
+        ];
+        for (input, expected) in cases {
+            assert_eq!(replies_for(input), expected, "input={:?}", String::from_utf8_lossy(input));
+        }
+    }
+
+    #[test]
+    fn test_複数の問い合わせには受信順に応答する() {
+        assert_eq!(replies_for(b"\x1b[c\x1b[6n"), "\x1b[?6c\x1b[1;1R");
+    }
+
+    #[test]
+    fn test_osc52のクリップボード読み取りには応答しない() {
+        assert_eq!(replies_for(b"\x1b]52;c;?\x07"), "");
+    }
+
+    #[test]
+    fn test_応答は一度取り出すと空になる() {
+        let mut term = TermWrapper::new(80, 24);
+        term.process(b"\x1b[c");
+        let mut first = Vec::new();
+        term.drain_replies((9, 18), &mut first);
+        let mut second = Vec::new();
+        term.drain_replies((9, 18), &mut second);
+        assert_eq!((first.as_slice(), second.as_slice()), (b"\x1b[?6c".as_slice(), b"".as_slice()));
+    }
+
+    // --- フォーカス報告（DECSET 1004）---
+
+    #[test]
+    fn test_フォーカス報告は1004有効時だけ送る() {
+        let mut term = TermWrapper::new(80, 24);
+        assert_eq!((term.focus_report(true), term.focus_report(false)), (None, None), "1004 無効時");
+        term.process(b"\x1b[?1004h");
+        assert_eq!(
+            (term.focus_report(true), term.focus_report(false)),
+            (Some(b"\x1b[I".as_slice()), Some(b"\x1b[O".as_slice())),
+            "1004 有効時"
+        );
+        term.process(b"\x1b[?1004l");
+        assert_eq!((term.focus_report(true), term.focus_report(false)), (None, None), "1004 解除後");
     }
 
     #[test]

@@ -64,8 +64,10 @@ pub fn get_wsl_distros() -> Vec<String> {
         return vec![];
     }
     let wide: Vec<u16> = stdout
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&pair| u16::from_le_bytes(pair))
         .collect();
     let text = String::from_utf16_lossy(&wide);
     text.lines()

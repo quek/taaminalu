@@ -20,6 +20,8 @@ pub struct Tab {
     pub term: TermWrapper,
     pub shell_type: ShellType,
     pub title: String,
+    /// PTY への書き戻し待ちの端末応答（UI スレッドの flush_replies で送る）
+    pending_replies: Vec<u8>,
 }
 
 impl Tab {
@@ -33,6 +35,7 @@ impl Tab {
             term,
             shell_type: shell,
             title,
+            pending_replies: Vec::new(),
         })
     }
 
@@ -44,8 +47,23 @@ impl Tab {
         self.pty.dup_process_handle()
     }
 
-    pub fn process_pty_output(&mut self, data: &[u8]) {
+    /// PTY 出力をパースし、生じた端末応答を溜める。
+    /// 応答が空から非空になった（書き戻しの依頼が必要）なら true。
+    pub fn process_pty_output(&mut self, data: &[u8], cell_px: (u16, u16)) -> bool {
+        let was_empty = self.pending_replies.is_empty();
         self.term.process(data);
+        self.term.drain_replies(cell_px, &mut self.pending_replies);
+        was_empty && !self.pending_replies.is_empty()
+    }
+
+    /// 溜まった端末応答を PTY に書き戻す
+    pub fn flush_replies(&mut self) -> io::Result<()> {
+        if self.pending_replies.is_empty() {
+            return Ok(());
+        }
+        let result = self.pty.write(&self.pending_replies).map(|_| ());
+        self.pending_replies.clear();
+        result
     }
 
     pub fn write_pty(&self, data: &[u8]) -> io::Result<usize> {

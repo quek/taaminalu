@@ -23,7 +23,7 @@ use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, PAINTSTRUCT};
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::cell::Flags;
-use alacritty_terminal::vte::ansi::{Color, NamedColor};
+use alacritty_terminal::vte::ansi::{Color, NamedColor, Rgb};
 
 use crate::tab::TabId;
 use crate::term::TermWrapper;
@@ -76,7 +76,8 @@ const fn rgb(r: u8, g: u8, b: u8) -> D2D1_COLOR_F {
 }
 
 const BG_COLOR: D2D1_COLOR_F = rgb(0x0C, 0x0C, 0x0C);
-const CURSOR_COLOR: D2D1_COLOR_F = rgb(0xCC, 0xCC, 0xCC);
+const CURSOR_RGB: (u8, u8, u8) = (0xCC, 0xCC, 0xCC);
+const CURSOR_COLOR: D2D1_COLOR_F = rgb(CURSOR_RGB.0, CURSOR_RGB.1, CURSOR_RGB.2);
 const SELECTION_COLOR: D2D1_COLOR_F = rgb(0x26, 0x4F, 0x78);
 const TAB_BAR_BG: D2D1_COLOR_F = rgb(0x1E, 0x1E, 0x1E);
 const TAB_ACTIVE_BG: D2D1_COLOR_F = rgb(0x0C, 0x0C, 0x0C);
@@ -165,6 +166,18 @@ fn indexed_color_rgb(idx: u8) -> (u8, u8, u8) {
             (v, v, v)
         }
     }
+}
+
+/// 色問い合わせ（OSC 4/10/11/12）に答える RGB。描画で実際に使う色と一致させる。
+/// index は alacritty_terminal の色インデックス（0-255=パレット、256=前景、257=背景、258=カーソル）。
+pub fn palette_rgb(index: usize) -> Rgb {
+    let (r, g, b) = match u8::try_from(index) {
+        Ok(idx) => indexed_color_rgb(idx),
+        Err(_) if index == NamedColor::Background as usize => DEFAULT_BG,
+        Err(_) if index == NamedColor::Cursor as usize => CURSOR_RGB,
+        Err(_) => DEFAULT_FG,
+    };
+    Rgb { r, g, b }
 }
 
 // --- タブバーヒットテスト ---
