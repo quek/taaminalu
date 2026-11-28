@@ -11,10 +11,12 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Graphics::Gdi::{InvalidateRect, ScreenToClient};
 use windows::Win32::Storage::FileSystem::ReadFile;
-use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
-use windows::Win32::System::Ole::CF_UNICODETEXT;
+use windows::Win32::System::Ole::{CF_BITMAP, CF_UNICODETEXT};
 use windows::Win32::System::Threading::{WaitForSingleObject, INFINITE};
 use windows::Win32::UI::Input::Ime::{
     CFS_POINT, CANDIDATEFORM, COMPOSITIONFORM,
@@ -853,14 +855,7 @@ unsafe extern "system" fn wnd_proc(
             let hdrop = HDROP(wparam.0 as *mut core::ffi::c_void);
             let paths = unsafe { query_dropped_paths(hdrop) };
             unsafe { DragFinish(hdrop) };
-            if let Some(app) = get_app(hwnd) {
-                let mut app = app.lock().unwrap();
-                let text = format_dropped_paths(&paths, &app.active().shell_type);
-                if !text.is_empty() {
-                    app.scroll_to_bottom();
-                    let _ = app.write_pty(text.as_bytes());
-                }
-            }
+            send_paths(hwnd, &paths);
             LRESULT(0)
         }
         WM_DEFERRED_PTY_WRITE => {
@@ -1118,9 +1113,26 @@ unsafe fn query_dropped_paths(hdrop: HDROP) -> Vec<String> {
     paths
 }
 
+/// ファイルパス群をアクティブタブのシェルに合わせて整形し、PTY に送る。
+fn send_paths(hwnd: HWND, paths: &[String]) {
+    if let Some(app) = get_app(hwnd) {
+        let mut app = app.lock().unwrap();
+        let text = format_dropped_paths(paths, &app.active().shell_type);
+        if !text.is_empty() {
+            app.scroll_to_bottom();
+            let _ = app.write_pty(text.as_bytes());
+        }
+    }
+}
+
 // --- クリップボード ---
 
+/// クリップボードの内容を貼り付ける。
+///
+/// テキストがあればテキストを、テキストが無く画像（スクリーンショット）があれば
+/// 保存済みの最新スクリーンショットのパスを貼り付ける。
 fn paste_from_clipboard(hwnd: HWND) {
+    let mut image_only = false;
     unsafe {
         if OpenClipboard(Some(hwnd)).is_err() {
             return;
@@ -1150,8 +1162,24 @@ fn paste_from_clipboard(hwnd: HWND) {
                 }
                 let _ = GlobalUnlock(hglobal);
             }
+        } else {
+            // CF_DIB / CF_DIBV5 しか無くても CF_BITMAP は合成されるので、これ 1 つで判定できる
+            image_only = IsClipboardFormatAvailable(CF_BITMAP.0 as u32).is_ok();
         }
         let _ = CloseClipboard();
+    }
+    // フォルダ走査はクリップボードを閉じてから行う（他アプリのクリップボード操作を待たせない）
+    if image_only {
+        paste_latest_screenshot(hwnd);
+    }
+}
+
+/// 最新のスクリーンショットのパスを、ドラッグ&ドロップと同じ形式で貼り付ける。
+fn paste_latest_screenshot(hwnd: HWND) {
+    match crate::screenshot::latest_screenshot() {
+        Ok(Some(path)) => send_paths(hwnd, &[path.to_string_lossy().into_owned()]),
+        Ok(None) => {}
+        Err(e) => eprintln!("[taaminalu] Failed to find latest screenshot: {}", e),
     }
 }
 

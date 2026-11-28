@@ -5,6 +5,7 @@ mod dnd;
 mod input;
 mod pty;
 mod render;
+mod screenshot;
 mod tab;
 mod term;
 mod tsf;
